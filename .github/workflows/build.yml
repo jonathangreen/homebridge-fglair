@@ -37,8 +37,8 @@ jobs:
       - name: Lint the project
         run: npm run lint
 
-      - name: Build the project
-        run: npm run build
+      - name: Build and test the project
+        run: npm test
 
       # Checks the locked dependencies, so only meaningful on the default Homebridge 1 install.
       - name: List, audit, fix outdated dependencies and build again

@@ -3,7 +3,7 @@ import { API, DynamicPlatformPlugin, Logger, PlatformAccessory, PlatformConfig, 
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings';
 import { HeatpumpAccessory } from './platformAccessory';
 import {FglairApi} from './fglairApi';
-import {DeviceInfoResponse} from './apiResponse';
+import {DeviceInfoResponse, DevicePropertiesResponse} from './apiResponse';
 
 /**
  * FujitsuPlatformPlugin
@@ -58,7 +58,7 @@ export class FujitsuPlatformPlugin implements DynamicPlatformPlugin {
    * Accessories must only be registered once, previously created accessories
    * must not be registered again to prevent "duplicate UUID" errors.
    */
-  discoverDevices() {
+  async discoverDevices() {
     const required = ['name', 'username', 'password', 'mac'];
     for(const setting of required) {
       if(this.config[setting] === undefined) {
@@ -67,62 +67,75 @@ export class FujitsuPlatformPlugin implements DynamicPlatformPlugin {
       }
     }
 
-    this.DeviceApi.getDevices().then(
-      devices => {
-        this.log.debug('Device Identifier: ', this.config.mac);
-        const prefix = 'ac-uty-';
-        let mac = this.config.mac.toLowerCase();
-        if (mac.startsWith(prefix)) {
-          mac = mac.slice(prefix.length);
-        }
-        if (!(mac in devices)) {
-          this.log.error(`Device: '${mac}' not found. Please check configuration.`);
-          return;
-        }
-        const device_info: DeviceInfoResponse = devices[mac];
+    const prefix = 'ac-uty-';
+    let mac = String(this.config.mac).toLowerCase();
+    if (mac.startsWith(prefix)) {
+      mac = mac.slice(prefix.length);
+    }
+    this.log.debug('Device Identifier: ', mac);
 
-        // create the device + UUID based on its serial number
-        this.log.debug('Creating device: ', device_info.dsn);
-        const uuid = this.api.hap.uuid.generate(device_info.dsn);
+    // Only the API calls are retried. Once accessory setup starts, a retry could build
+    // a second HeatpumpAccessory alongside the first, each with its own polling timers.
+    let device_info: DeviceInfoResponse;
+    let device_properties: DevicePropertiesResponse;
+    try {
+      const devices = await this.DeviceApi.getDevices();
+      if (!(mac in devices)) {
+        this.log.error(`Device: '${mac}' not found. Please check configuration.`);
+        return;
+      }
+      device_info = devices[mac];
+      device_properties = await this.DeviceApi.getDeviceProperties(device_info.dsn);
+    } catch (error) {
+      this.log.error('FGLair discovery failed; retrying in 30 seconds:', error instanceof Error ? error.message : String(error));
+      setTimeout(() => this.discoverDevices(), 30000);
+      return;
+    }
 
-        // see if an accessory with the same uuid has already been registered and restored from
-        // the cached devices we stored in the `configureAccessory` method above
-        let existingAccessory = this.accessories.find(accessory => accessory.UUID === uuid);
+    try {
+      this.setupAccessory(device_info, device_properties);
+    } catch (error) {
+      this.log.error('Failed to set up FGLair accessory:', error instanceof Error ? error.message : String(error));
+    }
+  }
 
-        const reset_cached = false;
-        if(reset_cached) {
-          for (const accessory of this.accessories) {
-            this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
-          }
-          existingAccessory = undefined;
-        }
+  private setupAccessory(device_info: DeviceInfoResponse, device_properties: DevicePropertiesResponse) {
+    // create the device + UUID based on its serial number
+    this.log.debug('Creating device: ', device_info.dsn);
+    const uuid = this.api.hap.uuid.generate(device_info.dsn);
 
-        this.DeviceApi.getDeviceProperties(device_info.dsn).then(
-          device_properties => {
-            if (existingAccessory) {
-              // the accessory already exists
-              this.log.info('Restoring existing accessory from cache:', existingAccessory.displayName);
+    // see if an accessory with the same uuid has already been registered and restored from
+    // the cached devices we stored in the `configureAccessory` method above
+    let existingAccessory = this.accessories.find(accessory => accessory.UUID === uuid);
 
-              // create the accessory handler for the restored accessory
-              // this is imported from `platformAccessory.ts`
-              new HeatpumpAccessory(this, existingAccessory, device_info, device_properties);
-            } else {
-              // the accessory does not yet exist, so we need to create it
-              this.log.info('Adding new accessory:', this.config.name);
+    const reset_cached = false;
+    if(reset_cached) {
+      for (const accessory of this.accessories) {
+        this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
+      }
+      existingAccessory = undefined;
+    }
 
-              // create a new accessory
-              const accessory = new this.api.platformAccessory(<string>this.config.name, uuid);
+    if (existingAccessory) {
+      // the accessory already exists
+      this.log.info('Restoring existing accessory from cache:', existingAccessory.displayName);
 
-              // create the accessory handler for the newly create accessory
-              // this is imported from `platformAccessory.ts`
-              new HeatpumpAccessory(this, accessory, device_info, device_properties);
+      // create the accessory handler for the restored accessory
+      // this is imported from `platformAccessory.ts`
+      new HeatpumpAccessory(this, existingAccessory, device_info, device_properties);
+    } else {
+      // the accessory does not yet exist, so we need to create it
+      this.log.info('Adding new accessory:', this.config.name);
 
-              // link the accessory to your platform
-              this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
-            }
-          },
-        );
-      },
-    );
+      // create a new accessory
+      const accessory = new this.api.platformAccessory(<string>this.config.name, uuid);
+
+      // create the accessory handler for the newly create accessory
+      // this is imported from `platformAccessory.ts`
+      new HeatpumpAccessory(this, accessory, device_info, device_properties);
+
+      // link the accessory to your platform
+      this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
+    }
   }
 }
