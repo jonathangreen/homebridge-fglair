@@ -40,7 +40,9 @@ jobs:
       - name: Build the project
         run: npm run build
 
+      # Checks the locked dependencies, so only meaningful on the default Homebridge 1 install.
       - name: List, audit, fix outdated dependencies and build again
+        if: matrix.homebridge-version == 1
         run: |
           npm list --outdated
           npm audit || true  # ignore failures
