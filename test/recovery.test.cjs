@@ -22,7 +22,13 @@ function api(expires = 0, logger = log) {
 // Object.create skips field initializers, so give bare accessories their default update state.
 function bareAccessory() {
   const accessory = Object.create(HeatpumpAccessory.prototype);
-  Object.assign(accessory, {updating: false, retryAfter: 0, failures: 0, pendingInput: false});
+  Object.assign(accessory, {
+    updating: false,
+    retryAfter: 0,
+    failures: 0,
+    pendingInput: false,
+    local_state: {getInitialized() { return {}; }},
+  });
   return accessory;
 }
 
@@ -388,8 +394,76 @@ for (const [name, contents] of Object.entries(corruptTokenFiles)) {
     assert.equal(urls.length, 1);
     assert.match(urls[0], /sign_in/);
     assert.equal(client.tokens.access, tokens.access_token);
+    assert(!JSON.stringify(warnings).includes('old-acc'));
   });
 }
+
+test('token file parse errors are logged without quoting the file', () => {
+  const tokenPath = path.join(directory, String(sequence++));
+  fs.writeFileSync(tokenPath, '{"access": secret-token');
+  const warnings = [];
+  const realParse = JSON.parse;
+  // Node 20 and later quote part of the input in parse errors; simulate that on any version.
+  JSON.parse = () => { throw new SyntaxError('Unexpected token \'s\', "secret-token" is not valid JSON'); };
+  try {
+    new FglairApi('test@example.invalid', 'test-password', {...log, warn: (...args) => warnings.push(args)}, tokenPath);
+  } finally {
+    JSON.parse = realParse;
+  }
+  assert.equal(warnings.length, 1);
+  assert(!JSON.stringify(warnings).includes('secret'));
+  assert.match(warnings[0].join(' '), /not valid JSON/);
+});
+
+test('a failed cleanup does not hide the error that stopped the token save', async () => {
+  const client = api();
+  global.fetch = async () => response(200, tokens);
+  const {renameSync, rmSync} = fs;
+  fs.renameSync = () => { throw new Error('rename failed'); };
+  fs.rmSync = () => { throw new Error('cleanup failed'); };
+  try {
+    await assert.rejects(client.authenticate(), /rename failed/);
+  } finally {
+    fs.renameSync = renameSync;
+    fs.rmSync = rmSync;
+  }
+});
+
+test('rejected passwords are not sent again until a growing delay has passed', async () => {
+  const client = api();
+  const urls = [];
+  let signIn = 401;
+  global.fetch = async url => {
+    urls.push(url);
+    return url.includes('refresh_token') ? response(401, {}) : response(signIn, tokens);
+  };
+  await assert.rejects(client.authenticate(), /HTTP 401/);
+  assert.equal(urls.filter(url => url.includes('sign_in')).length, 1);
+  assert.equal(Math.round((client.loginBlockedUntil - Date.now()) / 1000), 60);
+
+  // While blocked, a rejected refresh token does not lead to another password login.
+  await assert.rejects(client.authenticate(), /rejected the username or password/);
+  await assert.rejects(client.authenticate(), /rejected the username or password/);
+  assert.equal(urls.filter(url => url.includes('sign_in')).length, 1);
+
+  client.loginBlockedUntil = 0;
+  await assert.rejects(client.authenticate(), /HTTP 401/);
+  assert.equal(Math.round((client.loginBlockedUntil - Date.now()) / 1000), 120);
+
+  client.loginBlockedUntil = 0;
+  signIn = 200;
+  await client.authenticate();
+  assert.equal(client.tokens.access, tokens.access_token);
+  assert.equal(client.loginFailures, 0);
+  assert.equal(client.loginBlockedUntil, 0);
+});
+
+test('logins that fail for transient reasons do not block the next login', async () => {
+  const client = api();
+  global.fetch = async url => response(url.includes('refresh_token') ? 401 : 503, {});
+  await assert.rejects(client.authenticate(), /HTTP 503/);
+  assert.equal(client.loginBlockedUntil, 0);
+});
 
 test('missing token file logs in without a warning', async () => {
   const warnings = [];
@@ -439,4 +513,63 @@ test('HomeKit input is sent immediately during a backoff', async () => {
   // The input has been consumed, so background polling waits out the backoff again.
   await accessory.mainUpdateLoop();
   assert.equal(calls, 1);
+});
+
+function pendingCommandAccessory() {
+  const accessory = bareAccessory();
+  const pending = {operation: 3};
+  accessory.local_state = {getInitialized() { return {...pending}; }};
+  accessory.platform = {log};
+  accessory.updateLoop = async () => { throw new Error('offline'); };
+  return {accessory, pending};
+}
+
+test('a command that failed to send is retried within 30 seconds, however long the backoff', async () => {
+  const {accessory, pending} = pendingCommandAccessory();
+  // A long outage has already pushed background polling out to five minutes.
+  accessory.failures = 8;
+  accessory.retryAfter = Date.now() + 200000;
+  accessory.pendingInput = true;
+  await accessory.mainUpdateLoop();
+  assert.equal(accessory.failures, 8);
+  assert(accessory.retryAfter - Date.now() <= 30000);
+
+  // Scheduled retries of the command still count as failures, but stay 30 seconds apart.
+  accessory.retryAfter = 0;
+  await accessory.mainUpdateLoop();
+  assert.equal(accessory.failures, 9);
+  assert.equal(Math.round((accessory.retryAfter - Date.now()) / 1000), 30);
+
+  // Once nothing is waiting to be sent, polling returns to the full backoff.
+  delete pending.operation;
+  accessory.retryAfter = 0;
+  await accessory.mainUpdateLoop();
+  assert.equal(Math.round((accessory.retryAfter - Date.now()) / 1000), 300);
+});
+
+test('a short backoff is not lengthened by a failed command', async () => {
+  const {accessory} = pendingCommandAccessory();
+  accessory.failures = 1;
+  const retryAfter = Date.now() + 5000;
+  accessory.retryAfter = retryAfter;
+  accessory.pendingInput = true;
+  await accessory.mainUpdateLoop();
+  assert.equal(accessory.retryAfter, retryAfter);
+});
+
+test('repeated HomeKit input during an outage does not lengthen the backoff', async () => {
+  const accessory = bareAccessory();
+  accessory.platform = {log};
+  let calls = 0;
+  accessory.updateLoop = async () => { calls++; throw new Error('offline'); };
+  accessory.failures = 3;
+  const retryAfter = Date.now() + 20000;
+  accessory.retryAfter = retryAfter;
+  for (let i = 0; i < 10; i++) {
+    accessory.pendingInput = true;
+    await accessory.mainUpdateLoop();
+  }
+  assert.equal(calls, 10);
+  assert.equal(accessory.failures, 3);
+  assert(accessory.retryAfter <= retryAfter);
 });

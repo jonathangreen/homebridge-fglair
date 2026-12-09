@@ -29,8 +29,10 @@ export class HeatpumpAccessory {
   private pendingInput = false;
 
   // Backoff after failed updates: 5s, doubling on each consecutive failure, up to 5 minutes.
+  // While a HomeKit command is still waiting to be sent, retries are at most 30 seconds apart.
   private static readonly RETRY_BASE_MS = 5000;
   private static readonly RETRY_MAX_MS = 5 * 60 * 1000;
+  private static readonly PENDING_RETRY_MAX_MS = 30 * 1000;
 
   constructor(
     private readonly platform: FujitsuPlatformPlugin,
@@ -245,8 +247,9 @@ export class HeatpumpAccessory {
   }
 
   private async mainUpdateLoop() {
-    // New HomeKit input skips the backoff, so a command is never held back by an earlier failure.
-    if (this.updating || (Date.now() < this.retryAfter && !this.pendingInput)) {
+    const inBackoff = Date.now() < this.retryAfter;
+    // New HomeKit input skips the backoff, so a command is sent as soon as it is made.
+    if (this.updating || (inBackoff && !this.pendingInput)) {
       return;
     }
     this.updating = true;
@@ -256,21 +259,34 @@ export class HeatpumpAccessory {
       this.failures = 0;
       this.retryAfter = 0;
     } catch (error) {
-      this.failures += 1;
-      const delay = Math.min(
-        HeatpumpAccessory.RETRY_BASE_MS * 2 ** (this.failures - 1),
+      // An early attempt made for HomeKit input does not count as another failure, so repeated
+      // input during an outage cannot push background polling further out.
+      if (!inBackoff) {
+        this.failures += 1;
+      }
+      let delay = Math.min(
+        HeatpumpAccessory.RETRY_BASE_MS * 2 ** Math.max(this.failures - 1, 0),
         HeatpumpAccessory.RETRY_MAX_MS,
       );
-      this.retryAfter = Date.now() + delay;
+      if (this.hasPendingCommands()) {
+        // A command that failed to send is retried sooner than a background poll would be.
+        delay = Math.min(delay, HeatpumpAccessory.PENDING_RETRY_MAX_MS);
+      }
+      const now = Date.now();
+      this.retryAfter = inBackoff ? Math.min(this.retryAfter, now + delay) : now + delay;
       // Make the first update after the backoff a full sync.
       this.main_loop_counter = 29;
       this.platform.log.error(
-        `FGLair update failed; retrying in ${delay / 1000} seconds:`,
+        `FGLair update failed; retrying in ${Math.ceil((this.retryAfter - now) / 1000)} seconds:`,
         error instanceof Error ? error.message : String(error),
       );
     } finally {
       this.updating = false;
     }
+  }
+
+  private hasPendingCommands(): boolean {
+    return Object.keys(this.local_state.getInitialized()).length > 0;
   }
 
   private async updateLoop() {
