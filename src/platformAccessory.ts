@@ -363,9 +363,12 @@ export class HeatpumpAccessory {
 
   private onSetState<ValueType, NormalizedType>(
     x: CharacteristicValue,
-    property: NormalizedProperty<ValueType, NormalizedType>,
+    local_property: NormalizedProperty<ValueType, NormalizedType>,
+    remote_property: NormalizedProperty<ValueType, NormalizedType>,
     name: string) {
-    property.normalized_value = x as NormalizedType;
+    local_property.normalized_value = x as NormalizedType;
+    // Show the new value straight away; the next remote sync replaces it with the device's.
+    remote_property.normalized_value = x as NormalizedType;
     this.pendingInput = true;
     this.platform.log.debug(`${name} onSet`, x);
   }
@@ -385,7 +388,7 @@ export class HeatpumpAccessory {
   ): Characteristic {
     characteristic.onGet(() => this.onGetState(remote_property, characteristic.constructor.name));
     if (local_property !== null) {
-      characteristic.onSet(x => this.onSetState(x, local_property, characteristic.constructor.name));
+      characteristic.onSet(x => this.onSetState(x, local_property, remote_property, characteristic.constructor.name));
     }
 
     return characteristic;
@@ -395,6 +398,12 @@ export class HeatpumpAccessory {
     return this.platform.DeviceApi.getDeviceProperties(this.dsn)
       .then(getPropertiesResponse => {
         this.remote_state.setProperties(getPropertiesResponse);
+        // Values set while this request was in flight haven't been sent yet, so the
+        // response can't include them. Keep showing them until they are sent.
+        const pending = this.local_state.getInitialized();
+        for (const key in pending) {
+          this.remote_state[key].value = pending[key];
+        }
         this.platform.log.debug('Sync device properties.');
         this.platform.log.debug('Local state: ', this.local_state.getInitialized());
         this.platform.log.debug('Remote state: ', this.remote_state.getInitialized());
