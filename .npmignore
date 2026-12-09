@@ -2,6 +2,9 @@ test
 # Ignore source code
 src
 
+# Claude Code settings and worktrees
+.claude
+
 # ------------- Defaults ------------- #
 
 # gitHub actions
