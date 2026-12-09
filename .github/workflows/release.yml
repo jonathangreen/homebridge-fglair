@@ -4,28 +4,57 @@ on:
   # The build will be triggered when we publish a release
   release:
     types: [published]
+  # Publish an existing release tag by hand, e.g. to retry a failed publish. A rerun of a
+  # release-triggered run reuses the workflow from the tagged commit; this uses the current one.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish, e.g. v2.0.0
+        required: true
+
+permissions:
+  contents: read
+  # npm trusted publishing: npm checks this workflow's identity instead of a stored token.
+  id-token: write
 
 jobs:
   release:
     runs-on: ubuntu-latest
 
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
     steps:
 
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.TAG }}
 
       - name: Install Node.js 💻
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v6
         with:
-          node-version: 18
+          node-version: 24
           registry-url: https://registry.npmjs.org/
+
+      # Older npm can't use trusted publishing and fails with a misleading E404.
+      - name: Check npm supports trusted publishing
+        run: |
+          node -e '
+            const [major, minor, patch] = process.argv[1].split(".").map(Number);
+            if (major < 11 || (major === 11 && (minor < 5 || (minor === 5 && patch < 1)))) {
+              console.error(`npm ${process.argv[1]} is too old for trusted publishing; it needs 11.5.1 or later.`);
+              process.exit(1);
+            }
+          ' "$(npm --version)"
 
       - name: Install locked dependencies 🔧
         run: npm ci
 
+      - name: Test 🧪
+        run: npm test
+
       - name: Version ✅
-        run: npm version --no-git-tag-version ${{ github.event.release.tag_name }}
+        run: npm version --no-git-tag-version "$TAG"
 
       - name: Publish 📚
         run: npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
