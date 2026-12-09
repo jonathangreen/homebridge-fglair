@@ -5,6 +5,32 @@ import {DeviceState, isRetryableError, NormalizedProperty, OperationMode} from '
 import {DeviceInfoResponse, DevicePropertiesResponse} from './apiResponse';
 
 /**
+ * Up to 1.1.0 the fan and slat services added ConfiguredName to their optional
+ * characteristics on every launch. HAP doesn't dedupe that list and it is saved in
+ * the accessory cache, so it grew by one entry per service per restart; one
+ * long-running install reached 378,000 copies per service and a 239 MB cache.
+ * Remove the duplicates from a cached accessory and return how many were removed.
+ */
+export function removeDuplicateOptionalCharacteristics(accessory: PlatformAccessory): number {
+  let removed = 0;
+  for (const service of accessory.services) {
+    const seen = new Set<string>();
+    const unique: Characteristic[] = [];
+    for (const characteristic of service.optionalCharacteristics) {
+      if (!seen.has(characteristic.UUID)) {
+        seen.add(characteristic.UUID);
+        unique.push(characteristic);
+      }
+    }
+    removed += service.optionalCharacteristics.length - unique.length;
+    // Replace the contents in place rather than reassigning the array.
+    service.optionalCharacteristics.length = 0;
+    service.optionalCharacteristics.push(...unique);
+  }
+  return removed;
+}
+
+/**
  * Platform Accessory
  * An instance of this class is created for each accessory your platform registers
  * Each accessory may expose multiple services of different service types.
@@ -47,9 +73,6 @@ export class HeatpumpAccessory {
       .setCharacteristic(this.platform.Characteristic.FirmwareRevision, deviceInfo.sw_version)
       .setCharacteristic(this.platform.Characteristic.Name, this.remote_state.device_name.value);
 
-    // Repair services restored from the cache before adding to them
-    this.removeDuplicateOptionalCharacteristics();
-
     // Create the thermostat service
     this.thermostat = this.createThermostatService(this.fahrenheit);
 
@@ -72,36 +95,6 @@ export class HeatpumpAccessory {
     setInterval(this.updateCurrentTemp.bind(this), 2 * 60 * 1000);
   }
 
-  /**
-   * Up to 1.1.0 the fan and slat services added ConfiguredName to their optional
-   * characteristics on every launch. HAP doesn't dedupe that list and it is saved in
-   * the accessory cache, so it grew by one entry per service per restart; one
-   * long-running install reached 378,000 copies per service and a 239 MB cache.
-   * Remove the duplicates and save the cleaned accessory once.
-   */
-  private removeDuplicateOptionalCharacteristics(): number {
-    let removed = 0;
-    for (const service of this.accessory.services) {
-      const seen = new Set<string>();
-      const unique: Characteristic[] = [];
-      for (const characteristic of service.optionalCharacteristics) {
-        if (!seen.has(characteristic.UUID)) {
-          seen.add(characteristic.UUID);
-          unique.push(characteristic);
-        }
-      }
-      removed += service.optionalCharacteristics.length - unique.length;
-      // Replace the contents in place rather than reassigning the array.
-      service.optionalCharacteristics.length = 0;
-      service.optionalCharacteristics.push(...unique);
-    }
-    if (removed > 0) {
-      this.platform.log.info(`Removed ${removed} duplicate cached characteristics from ${this.accessory.displayName}.`);
-      this.platform.api.updatePlatformAccessories([this.accessory]);
-    }
-    return removed;
-  }
-
   /** Set a service's ConfiguredName, declaring it as optional only the first time. */
   private setConfiguredName(service: Service, name: string) {
     const configuredName = this.platform.Characteristic.ConfiguredName;
@@ -116,7 +109,7 @@ export class HeatpumpAccessory {
       this.accessory.addService(this.platform.Service.Thermostat);
 
     thermostat.setPrimaryService(true);
-    thermostat.updateCharacteristic(this.platform.Characteristic.ConfiguredName, 'Heatpump');
+    this.setConfiguredName(thermostat, 'Heatpump');
 
     let temp_unit;
     if(fahrenheit) {

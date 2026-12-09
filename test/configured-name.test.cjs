@@ -1,6 +1,10 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const {HeatpumpAccessory} = require('../dist/platformAccessory');
+const {FujitsuPlatformPlugin} = require('../dist/platform');
 
 // The HAP library Homebridge uses: hap-nodejs for Homebridge 1, @homebridge/hap-nodejs for 2.
 function loadHap() {
@@ -19,18 +23,46 @@ const hap = loadHap();
 const {Accessory, Characteristic, Service, uuid} = hap;
 const log = {debug() {}, info() {}, error() {}};
 
-// A HeatpumpAccessory with just enough of a platform to run the cache code.
-function heatpump(accessory) {
+// Holds no token file, so the platform's FGLair client starts without tokens.
+const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'fglair-configured-name-'));
+process.on('exit', () => fs.rmSync(storage, {recursive: true, force: true}));
+
+// The real platform with a stub Homebridge API. With no config, discovery stops at the
+// missing-setting check, so finishLaunching() runs only the code before discovery.
+function platform() {
   const saved = [];
   const messages = [];
-  const instance = Object.create(HeatpumpAccessory.prototype);
-  instance.accessory = accessory;
-  instance.platform = {
-    Service, Characteristic,
-    log: {...log, info: message => messages.push(message)},
-    api: {updatePlatformAccessories: accessories => saved.push(accessories)},
-  };
-  return {instance, saved, messages};
+  let didFinishLaunching;
+  const plugin = new FujitsuPlatformPlugin(
+    {...log, info: (...args) => messages.push(args.join(' '))},
+    {},
+    {
+      hap,
+      on: (event, callback) => {
+        if (event === 'didFinishLaunching') {
+          didFinishLaunching = callback;
+        }
+      },
+      user: {storagePath: () => storage},
+      // Records each save as the UUIDs of the accessories passed, so failures print short.
+      updatePlatformAccessories: accessories => saved.push(accessories.map(accessory => accessory.UUID)),
+    },
+  );
+  return {plugin, saved, messages, finishLaunching: () => didFinishLaunching()};
+}
+
+const deviceInfo = {dsn: 'test-dsn', product_name: 'Fujitsu', model: 'test-model', sw_version: '1.0'};
+const deviceProperties = [{property: {name: 'device_name', value: 'Fujitsu Mini Split'}}];
+
+// Runs the real HeatpumpAccessory constructor without starting its polling timers.
+function heatpump(plugin, accessory) {
+  const realSetInterval = global.setInterval;
+  global.setInterval = () => {};
+  try {
+    return new HeatpumpAccessory(plugin, accessory, deviceInfo, deviceProperties);
+  } finally {
+    global.setInterval = realSetInterval;
+  }
 }
 
 // Homebridge saves accessories with Accessory.serialize and restores them with deserialize.
@@ -39,8 +71,9 @@ const restart = accessory => Accessory.deserialize(JSON.parse(JSON.stringify(Acc
 const configuredNames = service =>
   service.optionalCharacteristics.filter(c => c.UUID === Characteristic.ConfiguredName.UUID).length;
 
-function newAccessory() {
-  const accessory = new Accessory('Fujitsu Mini Split', uuid.generate('test-dsn'));
+function newAccessory(dsn = 'test-dsn') {
+  const accessory = new Accessory('Fujitsu Mini Split', uuid.generate(dsn));
+  accessory.addService(Service.Thermostat);
   accessory.addService(Service.Fan);
   accessory.addService(Service.Slats, 'vertical', 'v');
   accessory.addService(Service.Slats, 'horizontal', 'h');
@@ -58,39 +91,91 @@ function launchOld(accessory) {
   });
 }
 
-// What the plugin does now on every launch.
+// What the plugin does now on every launch: Homebridge restores the cached accessory,
+// launching finishes, then the accessory handler names the services.
 function launchNew(accessory) {
-  const {instance, saved} = heatpump(accessory);
-  instance.removeDuplicateOptionalCharacteristics();
-  fanAndSlats(accessory).forEach((service, i) => instance.setConfiguredName(service, names[i]));
+  const {plugin, saved, finishLaunching} = platform();
+  plugin.configureAccessory(accessory);
+  finishLaunching();
+  heatpump(plugin, accessory);
   return saved;
 }
 
-test('a cached accessory bloated by old versions is cleaned and saved once', () => {
-  let accessory = newAccessory();
+// Adds what years of restarts under 1.1.0 left in the cache, then restarts.
+function bloat(accessory, copies = 1000) {
   launchOld(accessory);
   for (const service of fanAndSlats(accessory)) {
-    for (let i = 0; i < 1000; i++) {
+    for (let i = 0; i < copies; i++) {
       service.addOptionalCharacteristic(Characteristic.ConfiguredName);
     }
   }
-  accessory = restart(accessory);
+  return restart(accessory);
+}
+
+test('a cached accessory bloated by old versions is cleaned and saved once', () => {
+  const accessory = bloat(newAccessory());
   const fan = accessory.getService(Service.Fan);
   assert.equal(configuredNames(fan), 1001);
   const otherOptional = fan.optionalCharacteristics.length - 1001;
 
-  const {instance, saved, messages} = heatpump(accessory);
-  const removed = instance.removeDuplicateOptionalCharacteristics();
+  const {plugin, saved, messages, finishLaunching} = platform();
+  plugin.configureAccessory(accessory);
 
-  assert.equal(removed, 3000);
   for (const service of fanAndSlats(accessory)) {
     assert.equal(configuredNames(service), 1);
     const uuids = service.optionalCharacteristics.map(c => c.UUID);
     assert.equal(new Set(uuids).size, uuids.length);
   }
   assert.equal(fan.optionalCharacteristics.length, otherOptional + 1);
-  assert.deepEqual(saved, [[accessory]]);
-  assert.match(messages[0], /Removed 3000 duplicate cached characteristics/);
+  assert.ok(messages.some(message => /Removed 3000 duplicate cached characteristics/.test(message)), messages.join('\n'));
+  // Homebridge writes the whole cache on every save, so nothing is saved until launching finishes.
+  assert.deepEqual(saved, []);
+  finishLaunching();
+  assert.deepEqual(saved, [[accessory.UUID]]);
+  finishLaunching();
+  assert.deepEqual(saved, [[accessory.UUID]]);
+});
+
+test('every cached accessory is cleaned, even one discovery will not match, in a single save', () => {
+  const current = bloat(newAccessory('current-dsn'));
+  const leftover = bloat(newAccessory('old-dsn'), 10);
+  const clean = restart(newAccessory('clean-dsn'));
+
+  const {plugin, saved, finishLaunching} = platform();
+  for (const accessory of [current, leftover, clean]) {
+    plugin.configureAccessory(accessory);
+  }
+  // No config, so discovery fails and no HeatpumpAccessory is ever built.
+  finishLaunching();
+
+  assert.deepEqual(saved, [[current.UUID, leftover.UUID]]);
+  for (const accessory of [current, leftover]) {
+    for (const service of fanAndSlats(accessory)) {
+      assert.equal(configuredNames(service), 1);
+    }
+  }
+});
+
+test('a new accessory declares every characteristic it sets', () => {
+  const {plugin} = platform();
+  const accessory = new Accessory('Fujitsu Mini Split', uuid.generate('new-dsn'));
+  // HAP warns "Characteristic not in required or optional characteristic section" for undeclared ones.
+  // (The stub device has no temperatures, so HAP's out-of-range warnings are expected and ignored.)
+  const warnings = [];
+  accessory.on('characteristic-warning', warning => {
+    if (/not in required or optional/.test(warning.message)) {
+      warnings.push(`${warning.originatorChain.join(' > ')}: ${warning.message}`);
+    }
+  });
+  heatpump(plugin, accessory);
+  assert.deepEqual(warnings, []);
+
+  const thermostat = accessory.getService(Service.Thermostat);
+  assert.equal(configuredNames(thermostat), 1);
+  assert.equal(thermostat.getCharacteristic(Characteristic.ConfiguredName).value, 'Heatpump');
+  const restored = restart(accessory);
+  launchNew(restored);
+  assert.equal(configuredNames(restored.getService(Service.Thermostat)), 1);
 });
 
 test('a clean accessory is not saved again', () => {
