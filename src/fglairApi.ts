@@ -54,10 +54,22 @@ class FglairApiTokens {
   }
 }
 
-class FglairHttpError extends Error {
+export class FglairHttpError extends Error {
   constructor(public readonly status: number) {
     super(`FGLair HTTP ${status}`);
   }
+}
+
+/**
+ * Whether a failed request might succeed if sent again unchanged. Network
+ * failures, timeouts, server errors, rate limiting and authentication problems
+ * are transient; any other 4xx means FGLair rejected the request itself.
+ */
+export function isRetryableError(error: unknown): boolean {
+  if (!(error instanceof FglairHttpError)) {
+    return true;
+  }
+  return error.status >= 500 || [401, 408, 429].includes(error.status);
 }
 
 export class FglairApi {

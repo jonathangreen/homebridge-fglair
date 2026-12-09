@@ -1,7 +1,7 @@
 import {Characteristic, CharacteristicValue, PlatformAccessory, Service} from 'homebridge';
 
 import {FujitsuPlatformPlugin} from './platform';
-import {DeviceState, NormalizedProperty, OperationMode} from './fglairApi';
+import {DeviceState, isRetryableError, NormalizedProperty, OperationMode} from './fglairApi';
 import {DeviceInfoResponse, DevicePropertiesResponse} from './apiResponse';
 
 /**
@@ -269,6 +269,17 @@ export class HeatpumpAccessory {
       try {
         await this.platform.DeviceApi.setDeviceProperties(this.dsn, initialized);
       } catch (error) {
+        if (!isRetryableError(error)) {
+          // FGLair rejected the values themselves; resending them would fail forever
+          // and block every later sync. Drop them and resync so HomeKit shows the real state.
+          this.platform.log.error(
+            'FGLair rejected property update; discarding:',
+            initialized,
+            error instanceof Error ? error.message : String(error),
+          );
+          await this.remoteSync();
+          return;
+        }
         for (const key in initialized) {
           if (!this.local_state[key].initialized()) {
             this.local_state[key].value = initialized[key];

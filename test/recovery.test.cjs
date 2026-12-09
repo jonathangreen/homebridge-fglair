@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const {FglairApi} = require('../dist/fglairApi');
+const {FglairApi, FglairHttpError} = require('../dist/fglairApi');
 const {HeatpumpAccessory} = require('../dist/platformAccessory');
 const {FujitsuPlatformPlugin} = require('../dist/platform');
 
@@ -205,6 +205,75 @@ test('failed writes retain pending commands without replacing newer input', asyn
   };
   await assert.rejects(accessory.updateLoop(), /offline/);
   assert.equal(property.value, 7);
+});
+
+function pendingWriteAccessory(setDeviceProperties) {
+  const accessory = Object.create(HeatpumpAccessory.prototype);
+  accessory.main_loop_counter = 0;
+  accessory.dsn = 'test-device';
+  const property = {
+    pending: true,
+    raw: 3,
+    get value() { return this.raw; },
+    set value(value) { this.raw = value; this.pending = true; },
+    initialized() { return this.pending; },
+    reset() { this.pending = false; },
+  };
+  accessory.local_state = {
+    operation: property,
+    getInitialized() { return property.pending ? {operation: property.value} : {}; },
+  };
+  const counts = {syncs: 0, errors: 0};
+  accessory.remoteSync = async () => { counts.syncs++; };
+  accessory.platform = {log: {...log, error() { counts.errors++; }}, DeviceApi: {setDeviceProperties}};
+  return {accessory, property, counts};
+}
+
+for (const status of [400, 404, 422]) {
+  test(`writes rejected by FGLair (${status}) are dropped and state is resynced`, async () => {
+    const {accessory, property, counts} = pendingWriteAccessory(async () => { throw new FglairHttpError(status); });
+    await accessory.updateLoop();
+    assert.equal(property.pending, false);
+    assert.equal(counts.syncs, 1);
+    assert.equal(counts.errors, 1);
+  });
+}
+
+for (const status of [401, 408, 429, 500, 503]) {
+  test(`writes that fail transiently (${status}) are retained`, async () => {
+    const {accessory, property, counts} = pendingWriteAccessory(async () => { throw new FglairHttpError(status); });
+    await assert.rejects(accessory.updateLoop(), new RegExp(`HTTP ${status}`));
+    assert.equal(property.pending, true);
+    assert.equal(property.value, 3);
+    assert.equal(counts.syncs, 0);
+  });
+}
+
+test('discovery does not retry when accessory setup fails', async () => {
+  const platform = Object.create(FujitsuPlatformPlugin.prototype);
+  platform.config = {name: 'Test', username: 'test', password: 'test', mac: 'abc'};
+  platform.api = {
+    hap: {uuid: {generate() { return 'test-uuid'; }}},
+    platformAccessory: class { constructor() { throw new Error('setup failed'); } },
+  };
+  platform.accessories = [];
+  const errors = [];
+  platform.log = {...log, error: (...args) => errors.push(args.join(' '))};
+  platform.DeviceApi = {
+    async getDevices() { return {abc: {dsn: 'test-device'}}; },
+    async getDeviceProperties() { return []; },
+  };
+  const originalTimeout = global.setTimeout;
+  let retried = false;
+  global.setTimeout = () => { retried = true; };
+  try {
+    await platform.discoverDevices();
+  } finally {
+    global.setTimeout = originalTimeout;
+  }
+  assert.equal(retried, false);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /setup failed/);
 });
 
 for (const stage of ['devices', 'properties']) {
