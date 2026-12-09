@@ -1,7 +1,7 @@
 import { API, DynamicPlatformPlugin, Logger, PlatformAccessory, PlatformConfig, Service, Characteristic } from 'homebridge';
 
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings';
-import { HeatpumpAccessory } from './platformAccessory';
+import { HeatpumpAccessory, removeDuplicateOptionalCharacteristics } from './platformAccessory';
 import {FglairApi} from './fglairApi';
 import {DeviceInfoResponse, DevicePropertiesResponse} from './apiResponse';
 
@@ -16,6 +16,9 @@ export class FujitsuPlatformPlugin implements DynamicPlatformPlugin {
 
   // this is used to track restored cached accessories
   public readonly accessories: PlatformAccessory[] = [];
+
+  // cached accessories that configureAccessory repaired, saved once launching finishes
+  private readonly repairedAccessories: PlatformAccessory[] = [];
 
   public DeviceApi: FglairApi;
 
@@ -32,6 +35,7 @@ export class FujitsuPlatformPlugin implements DynamicPlatformPlugin {
     // to start discovery of new accessories.
     this.api.on('didFinishLaunching', () => {
       log.debug('Executed didFinishLaunching callback');
+      this.saveRepairedAccessories();
       // run the method to discover / register your devices as accessories
       this.discoverDevices();
     });
@@ -49,8 +53,27 @@ export class FujitsuPlatformPlugin implements DynamicPlatformPlugin {
   configureAccessory(accessory: PlatformAccessory) {
     this.log.info('Loading accessory from cache:', accessory.displayName);
 
+    // Repair every cached accessory, not just the one discovery matches: one left over from
+    // an earlier device would otherwise stay bloated, and so would all of them while discovery fails.
+    const removed = removeDuplicateOptionalCharacteristics(accessory);
+    if (removed > 0) {
+      this.log.info(`Removed ${removed} duplicate cached characteristics from ${accessory.displayName}.`);
+      this.repairedAccessories.push(accessory);
+    }
+
     // add the restored accessory to the accessories cache so we can track if it has already been registered
     this.accessories.push(accessory);
+  }
+
+  /**
+   * Save the accessories configureAccessory repaired. Homebridge writes the whole cache on
+   * every save, so this waits until launching finishes, when every accessory is repaired,
+   * and saves once rather than once per accessory.
+   */
+  saveRepairedAccessories() {
+    if (this.repairedAccessories.length > 0) {
+      this.api.updatePlatformAccessories(this.repairedAccessories.splice(0));
+    }
   }
 
   /**

@@ -5,6 +5,32 @@ import {DeviceState, isRetryableError, NormalizedProperty, OperationMode} from '
 import {DeviceInfoResponse, DevicePropertiesResponse} from './apiResponse';
 
 /**
+ * Up to 1.1.0 the fan and slat services added ConfiguredName to their optional
+ * characteristics on every launch. HAP doesn't dedupe that list and it is saved in
+ * the accessory cache, so it grew by one entry per service per restart; one
+ * long-running install reached 378,000 copies per service and a 239 MB cache.
+ * Remove the duplicates from a cached accessory and return how many were removed.
+ */
+export function removeDuplicateOptionalCharacteristics(accessory: PlatformAccessory): number {
+  let removed = 0;
+  for (const service of accessory.services) {
+    const seen = new Set<string>();
+    const unique: Characteristic[] = [];
+    for (const characteristic of service.optionalCharacteristics) {
+      if (!seen.has(characteristic.UUID)) {
+        seen.add(characteristic.UUID);
+        unique.push(characteristic);
+      }
+    }
+    removed += service.optionalCharacteristics.length - unique.length;
+    // Replace the contents in place rather than reassigning the array.
+    service.optionalCharacteristics.length = 0;
+    service.optionalCharacteristics.push(...unique);
+  }
+  return removed;
+}
+
+/**
  * Platform Accessory
  * An instance of this class is created for each accessory your platform registers
  * Each accessory may expose multiple services of different service types.
@@ -77,12 +103,21 @@ export class HeatpumpAccessory {
     setInterval(this.updateCurrentTemp.bind(this), 2 * 60 * 1000);
   }
 
+  /** Set a service's ConfiguredName, declaring it as optional only the first time. */
+  private setConfiguredName(service: Service, name: string) {
+    const configuredName = this.platform.Characteristic.ConfiguredName;
+    if (!service.optionalCharacteristics.some(characteristic => characteristic.UUID === configuredName.UUID)) {
+      service.addOptionalCharacteristic(configuredName);
+    }
+    service.updateCharacteristic(configuredName, name);
+  }
+
   private createThermostatService(fahrenheit: boolean): Service {
     const thermostat = this.accessory.getService(this.platform.Service.Thermostat) ||
       this.accessory.addService(this.platform.Service.Thermostat);
 
     thermostat.setPrimaryService(true);
-    thermostat.updateCharacteristic(this.platform.Characteristic.ConfiguredName, 'Heatpump');
+    this.setConfiguredName(thermostat, 'Heatpump');
 
     let temp_unit;
     if(fahrenheit) {
@@ -146,8 +181,7 @@ export class HeatpumpAccessory {
 
     fan.setPrimaryService(false);
     mainService.addLinkedService(fan);
-    fan.addOptionalCharacteristic(this.platform.Characteristic.ConfiguredName);
-    fan.updateCharacteristic(this.platform.Characteristic.ConfiguredName, 'Fan');
+    this.setConfiguredName(fan, 'Fan');
 
     this.setHandlers(
       fan.getCharacteristic(this.platform.Characteristic.RotationSpeed),
@@ -176,8 +210,7 @@ export class HeatpumpAccessory {
     vslat.setPrimaryService(false);
     mainService.addLinkedService(vslat);
     vslat.updateCharacteristic(this.platform.Characteristic.SlatType, this.platform.Characteristic.SlatType.VERTICAL);
-    vslat.addOptionalCharacteristic(this.platform.Characteristic.ConfiguredName);
-    vslat.updateCharacteristic(this.platform.Characteristic.ConfiguredName, 'Vertical');
+    this.setConfiguredName(vslat, 'Vertical');
 
     this.setHandlers(
       vslat.getCharacteristic(this.platform.Characteristic.SwingMode),
@@ -212,8 +245,7 @@ export class HeatpumpAccessory {
     hslat.setPrimaryService(false);
     mainService.addLinkedService(hslat);
     hslat.updateCharacteristic(this.platform.Characteristic.SlatType, this.platform.Characteristic.SlatType.HORIZONTAL);
-    hslat.addOptionalCharacteristic(this.platform.Characteristic.ConfiguredName);
-    hslat.updateCharacteristic(this.platform.Characteristic.ConfiguredName, 'Horizontal');
+    this.setConfiguredName(hslat, 'Horizontal');
 
     this.setHandlers(
       hslat.getCharacteristic(this.platform.Characteristic.SwingMode),
