@@ -26,12 +26,30 @@ class FglairApiTokens {
   }
 
   load() {
-    if (fs.existsSync(this.tokenPath)) {
-      const data = JSON.parse(fs.readFileSync(this.tokenPath, 'utf8'));
-      this.access = data.access;
-      this.refresh = data.refresh;
-      this.expires = data.expires;
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(this.tokenPath, 'utf8'));
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT') {
+        // Log only the kind of failure: a JSON parse error message quotes part of the file,
+        // which would put token text in the log.
+        const reason = error instanceof SyntaxError ? 'not valid JSON' : code ?? (error instanceof Error ? error.name : 'unknown error');
+        this.log.warn('Ignoring unreadable FGLair token file; logging in again:', reason);
+      }
+      return;
     }
+    const valid = data !== null && typeof data === 'object'
+      && (data.access === null || typeof data.access === 'string')
+      && (data.refresh === null || typeof data.refresh === 'string')
+      && (data.expires === null || typeof data.expires === 'number');
+    if (!valid) {
+      this.log.warn('Ignoring malformed FGLair token file; logging in again.');
+      return;
+    }
+    this.access = data.access;
+    this.refresh = data.refresh;
+    this.expires = data.expires;
   }
 
   save() {
@@ -40,7 +58,22 @@ class FglairApiTokens {
       refresh: this.refresh,
       expires: this.expires,
     });
-    fs.writeFileSync(this.tokenPath, data, {flag: 'w', mode: 0o600});
+    // Write a private temporary file and rename it into place: the rename is atomic, so an
+    // interrupted write can never leave a truncated token file, and the result is always 0600
+    // even if an older version created the file with looser permissions.
+    const temporary = `${this.tokenPath}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(temporary, data, {mode: 0o600});
+      fs.chmodSync(temporary, 0o600);
+      fs.renameSync(temporary, this.tokenPath);
+    } catch (error) {
+      try {
+        fs.rmSync(temporary, {force: true});
+      } catch {
+        // Report the failure that stopped the save, not a failed cleanup after it.
+      }
+      throw error;
+    }
   }
 
   accessTokenValid(): boolean {
@@ -72,9 +105,25 @@ export function isRetryableError(error: unknown): boolean {
   return error.status >= 500 || [401, 408, 429].includes(error.status);
 }
 
+/**
+ * Whether FGLair refused the request or credentials outright. Unlike an outage, timeout or
+ * rate limiting, sending the same request again will get the same answer.
+ */
+function isRejection(error: unknown): boolean {
+  return error instanceof FglairHttpError && error.status >= 400 && error.status < 500
+    && ![408, 429].includes(error.status);
+}
+
 export class FglairApi {
   protected tokens: FglairApiTokens;
   private authentication?: Promise<void>;
+  private loginFailures = 0;
+  private loginBlockedUntil = 0;
+
+  // After FGLair rejects the username or password, wait 1 minute before trying them again,
+  // doubling on each consecutive rejection up to 30 minutes.
+  private static readonly LOGIN_RETRY_BASE_MS = 60 * 1000;
+  private static readonly LOGIN_RETRY_MAX_MS = 30 * 60 * 1000;
 
   protected static API_GET_ACCESS_TOKEN_URL = 'https://user-field.aylanetworks.com/users/sign_in.json';
   protected static API_GET_REFRESH_TOKEN_URL = 'https://user-field.aylanetworks.com/users/refresh_token.json';
@@ -97,35 +146,63 @@ export class FglairApi {
       'Accept': 'application/json',
     };
     if(auth) {
-      headers['Authorization'] = 'auth_token ' + this.tokens.access;
+      headers['Authorization'] = this.authorization();
     }
     return headers;
   }
 
+  private authorization() {
+    return 'auth_token ' + this.tokens.access;
+  }
+
   protected async getTokens() {
-    const response = await this.request(FglairApi.API_GET_ACCESS_TOKEN_URL, {
-      method: 'POST',
-      body: JSON.stringify({
-        user: {
-          email: this.username,
-          password: this.password,
-          application: {
-            app_id: 'CJIOSP-id',
-            app_secret: 'CJIOSP-Vb8MQL_lFiYQ7DKjN0eCFXznKZE',
+    // Rejected credentials stay rejected until the configuration changes, and repeated
+    // attempts can lock the account, so do not send the password again too soon.
+    const wait = this.loginBlockedUntil - Date.now();
+    if (wait > 0) {
+      throw new Error(`FGLair rejected the username or password; next login attempt in ${Math.ceil(wait / 1000)} seconds`);
+    }
+    let response: Response;
+    try {
+      response = await this.request(FglairApi.API_GET_ACCESS_TOKEN_URL, {
+        method: 'POST',
+        body: JSON.stringify({
+          user: {
+            email: this.username,
+            password: this.password,
+            application: {
+              app_id: 'CJIOSP-id',
+              app_secret: 'CJIOSP-Vb8MQL_lFiYQ7DKjN0eCFXznKZE',
+            },
           },
-        },
-      }),
-      headers: this.headers(false),
-    });
+        }),
+        headers: this.headers(false),
+      });
+    } catch (error) {
+      if (isRejection(error)) {
+        this.loginFailures += 1;
+        this.loginBlockedUntil = Date.now() + Math.min(
+          FglairApi.LOGIN_RETRY_BASE_MS * 2 ** (this.loginFailures - 1),
+          FglairApi.LOGIN_RETRY_MAX_MS,
+        );
+      }
+      throw error;
+    }
     const decoded = await response.json() as AuthResponse;
     this.tokens.fromResponse(decoded);
+    this.loginFailures = 0;
+    this.loginBlockedUntil = 0;
   }
 
   protected async request(url: string, options: RequestInit & {headers: Record<string, string>}, retry = true): Promise<Response> {
     const response = await fetch(url, {...options, signal: AbortSignal.timeout(15000)});
     if (response.status === 401 && options.headers.Authorization && retry) {
       await response.body?.cancel();
-      this.tokens.expires = 0;
+      // Only invalidate the token this request was sent with. If a concurrent request has
+      // already refreshed it, clearing it again would throw away the new token.
+      if (options.headers.Authorization === this.authorization()) {
+        this.tokens.expires = 0;
+      }
       await this.authenticate();
       return this.request(url, {...options, headers: this.headers()}, false);
     }
@@ -171,9 +248,12 @@ export class FglairApi {
       });
       this.tokens.fromResponse(await response.json() as AuthResponse);
     } catch (error) {
-      if (!(error instanceof FglairHttpError) || ![401, 403, 422].includes(error.status)) {
+      // A 4xx from the refresh endpoint means the refresh token itself was rejected, so log in
+      // again with the password. Outages, timeouts and rate limiting keep the saved tokens.
+      if (!isRejection(error)) {
         throw error;
       }
+      this.log.debug('FglairApi.authenticate: Refresh token rejected; logging in again.');
       await this.getTokens();
     }
   }
