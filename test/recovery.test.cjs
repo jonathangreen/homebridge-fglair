@@ -8,7 +8,7 @@ const {HeatpumpAccessory} = require('../dist/platformAccessory');
 const {FujitsuPlatformPlugin} = require('../dist/platform');
 
 const realFetch = global.fetch;
-const log = {debug() {}, info() {}, error() {}};
+const log = {debug() {}, info() {}, warn() {}, error() {}};
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'fglair-recovery-'));
 const tokens = {access_token: 'new-access', refresh_token: 'new-refresh', expires_in: 3600};
 let sequence = 0;
@@ -17,6 +17,13 @@ function api(expires = 0, logger = log) {
   const tokenPath = path.join(directory, String(sequence++));
   fs.writeFileSync(tokenPath, JSON.stringify({access: 'old-access', refresh: 'old-refresh', expires}));
   return new FglairApi('test@example.invalid', 'test-password', logger, tokenPath);
+}
+
+// Object.create skips field initializers, so give bare accessories their default update state.
+function bareAccessory() {
+  const accessory = Object.create(HeatpumpAccessory.prototype);
+  Object.assign(accessory, {updating: false, retryAfter: 0, failures: 0, pendingInput: false});
+  return accessory;
 }
 
 function response(status, body) {
@@ -31,7 +38,7 @@ function response(status, body) {
 afterEach(() => { global.fetch = realFetch; });
 after(() => { fs.rmSync(directory, {recursive: true, force: true}); });
 
-for (const status of [401, 403, 422]) {
+for (const status of [400, 401, 403, 404, 422]) {
   test(`rejected refresh (${status}) falls back to login without logging tokens`, async () => {
     const messages = [];
     const client = api(0, {...log, debug: (...args) => messages.push(args)});
@@ -131,7 +138,7 @@ test('requests use a 15 second deadline and propagate timeout failures', async (
 });
 
 test('poll failure is contained, backs off, then recovers', async () => {
-  const accessory = Object.create(HeatpumpAccessory.prototype);
+  const accessory = bareAccessory();
   let calls = 0;
   let errors = 0;
   accessory.platform = {log: {error() { errors++; }}};
@@ -148,7 +155,7 @@ test('poll failure is contained, backs off, then recovers', async () => {
 });
 
 test('slow updates do not overlap', async () => {
-  const accessory = Object.create(HeatpumpAccessory.prototype);
+  const accessory = bareAccessory();
   let calls = 0;
   let finish;
   accessory.updateLoop = () => { calls++; return new Promise(resolve => { finish = resolve; }); };
@@ -161,7 +168,7 @@ test('slow updates do not overlap', async () => {
 });
 
 test('failed property synchronization retries on the first poll after backoff', async () => {
-  const accessory = Object.create(HeatpumpAccessory.prototype);
+  const accessory = bareAccessory();
   accessory.main_loop_counter = 29;
   accessory.local_state = {getInitialized() { return {}; }};
   accessory.remote_state = {setProperties(properties) { assert.deepEqual(properties, []); }};
@@ -180,7 +187,7 @@ test('failed property synchronization retries on the first poll after backoff', 
 });
 
 test('failed writes retain pending commands without replacing newer input', async () => {
-  const accessory = Object.create(HeatpumpAccessory.prototype);
+  const accessory = bareAccessory();
   accessory.main_loop_counter = 0;
   accessory.dsn = 'test-device';
   const property = {
@@ -208,7 +215,7 @@ test('failed writes retain pending commands without replacing newer input', asyn
 });
 
 function pendingWriteAccessory(setDeviceProperties) {
-  const accessory = Object.create(HeatpumpAccessory.prototype);
+  const accessory = bareAccessory();
   accessory.main_loop_counter = 0;
   accessory.dsn = 'test-device';
   const property = {
@@ -303,3 +310,133 @@ for (const stage of ['devices', 'properties']) {
     }
   });
 }
+
+for (const status of [408, 429]) {
+  test(`transient refresh failure (${status}) keeps saved credentials without logging in`, async () => {
+    const client = api();
+    const urls = [];
+    global.fetch = async url => { urls.push(url); return response(status, {}); };
+    await assert.rejects(client.authenticate(), new RegExp(`HTTP ${status}`));
+    assert.equal(urls.length, 1);
+    assert.equal(client.tokens.refresh, 'old-refresh');
+  });
+}
+
+test('a late 401 for a token that was already refreshed does not refresh again', async () => {
+  const client = api(Date.now() + 3600000);
+  let refreshes = 0;
+  let oldTokenCalls = 0;
+  let bothSent;
+  const bothSentPromise = new Promise(resolve => { bothSent = resolve; });
+  let refreshed;
+  const refreshedPromise = new Promise(resolve => { refreshed = resolve; });
+  global.fetch = async (url, options) => {
+    if (url.includes('refresh_token')) {
+      refreshes++;
+      refreshed();
+      return response(200, {...tokens, access_token: `access-${refreshes}`});
+    }
+    if (options.headers.Authorization === 'auth_token old-access') {
+      // Both requests go out with the old token; the second 401 only arrives after the refresh.
+      const call = ++oldTokenCalls;
+      if (call === 2) bothSent();
+      await bothSentPromise;
+      if (call === 2) {
+        await refreshedPromise;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      return response(401, {});
+    }
+    return response(200, [{device: {mac: 'ABC', dsn: 'test-device'}}]);
+  };
+  const results = await Promise.all([client.getDevices(), client.getDevices()]);
+  assert.equal(oldTokenCalls, 2);
+  assert.equal(refreshes, 1);
+  assert.equal(client.tokens.access, 'access-1');
+  for (const devices of results) {
+    assert.equal(devices.abc.dsn, 'test-device');
+  }
+});
+
+test('saving tokens makes an existing token file private and leaves no temporary files', async () => {
+  const client = api();
+  fs.chmodSync(client.tokenPath, 0o644);
+  global.fetch = async () => response(200, tokens);
+  await client.authenticate();
+  assert.equal(fs.statSync(client.tokenPath).mode & 0o777, 0o600);
+  assert.equal(JSON.parse(fs.readFileSync(client.tokenPath, 'utf8')).access, tokens.access_token);
+  assert.deepEqual(fs.readdirSync(directory).filter(name => name.endsWith('.tmp')), []);
+});
+
+const corruptTokenFiles = {
+  'empty': '',
+  'truncated': '{"access": "old-acc',
+  'null': 'null',
+  'wrongly typed': '{"access": 1, "refresh": null, "expires": "soon"}',
+};
+for (const [name, contents] of Object.entries(corruptTokenFiles)) {
+  test(`${name} token file is ignored with a warning and triggers a fresh login`, async () => {
+    const tokenPath = path.join(directory, String(sequence++));
+    fs.writeFileSync(tokenPath, contents);
+    const warnings = [];
+    const logger = {...log, warn: (...args) => warnings.push(args)};
+    const client = new FglairApi('test@example.invalid', 'test-password', logger, tokenPath);
+    const urls = [];
+    global.fetch = async url => { urls.push(url); return response(200, tokens); };
+    await client.authenticate();
+    assert.equal(warnings.length, 1);
+    assert.equal(urls.length, 1);
+    assert.match(urls[0], /sign_in/);
+    assert.equal(client.tokens.access, tokens.access_token);
+  });
+}
+
+test('missing token file logs in without a warning', async () => {
+  const warnings = [];
+  const logger = {...log, warn: (...args) => warnings.push(args)};
+  const client = new FglairApi('test@example.invalid', 'test-password', logger, path.join(directory, String(sequence++)));
+  global.fetch = async () => response(200, tokens);
+  await client.authenticate();
+  assert.equal(warnings.length, 0);
+  assert.equal(client.tokens.access, tokens.access_token);
+});
+
+test('consecutive update failures back off exponentially up to five minutes, and success resets', async () => {
+  const accessory = bareAccessory();
+  accessory.platform = {log};
+  let fail = true;
+  accessory.updateLoop = async () => { if (fail) throw new Error('offline'); };
+  const delays = [];
+  for (let i = 0; i < 9; i++) {
+    accessory.retryAfter = 0;
+    const before = Date.now();
+    await accessory.mainUpdateLoop();
+    delays.push(Math.round((accessory.retryAfter - before) / 1000));
+  }
+  assert.deepEqual(delays, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+  accessory.retryAfter = 0;
+  fail = false;
+  await accessory.mainUpdateLoop();
+  assert.equal(accessory.failures, 0);
+  assert.equal(accessory.retryAfter, 0);
+  fail = true;
+  const before = Date.now();
+  await accessory.mainUpdateLoop();
+  assert.equal(Math.round((accessory.retryAfter - before) / 1000), 5);
+});
+
+test('HomeKit input is sent immediately during a backoff', async () => {
+  const accessory = bareAccessory();
+  accessory.platform = {log};
+  let calls = 0;
+  accessory.updateLoop = async () => { calls++; throw new Error('offline'); };
+  accessory.retryAfter = Date.now() + 60000;
+  await accessory.mainUpdateLoop();
+  assert.equal(calls, 0);
+  accessory.onSetState(21, {set normalized_value(value) { this.value = value; }}, 'TargetTemperature');
+  await accessory.mainUpdateLoop();
+  assert.equal(calls, 1);
+  // The input has been consumed, so background polling waits out the backoff again.
+  await accessory.mainUpdateLoop();
+  assert.equal(calls, 1);
+});

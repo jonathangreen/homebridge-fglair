@@ -25,6 +25,12 @@ export class HeatpumpAccessory {
   private main_loop_counter = 0;
   private updating = false;
   private retryAfter = 0;
+  private failures = 0;
+  private pendingInput = false;
+
+  // Backoff after failed updates: 5s, doubling on each consecutive failure, up to 5 minutes.
+  private static readonly RETRY_BASE_MS = 5000;
+  private static readonly RETRY_MAX_MS = 5 * 60 * 1000;
 
   constructor(
     private readonly platform: FujitsuPlatformPlugin,
@@ -239,16 +245,29 @@ export class HeatpumpAccessory {
   }
 
   private async mainUpdateLoop() {
-    if (this.updating || Date.now() < this.retryAfter) {
+    // New HomeKit input skips the backoff, so a command is never held back by an earlier failure.
+    if (this.updating || (Date.now() < this.retryAfter && !this.pendingInput)) {
       return;
     }
     this.updating = true;
+    this.pendingInput = false;
     try {
       await this.updateLoop();
+      this.failures = 0;
+      this.retryAfter = 0;
     } catch (error) {
-      this.retryAfter = Date.now() + 30000;
+      this.failures += 1;
+      const delay = Math.min(
+        HeatpumpAccessory.RETRY_BASE_MS * 2 ** (this.failures - 1),
+        HeatpumpAccessory.RETRY_MAX_MS,
+      );
+      this.retryAfter = Date.now() + delay;
+      // Make the first update after the backoff a full sync.
       this.main_loop_counter = 29;
-      this.platform.log.error('FGLair update failed; retrying in 30 seconds:', error instanceof Error ? error.message : String(error));
+      this.platform.log.error(
+        `FGLair update failed; retrying in ${delay / 1000} seconds:`,
+        error instanceof Error ? error.message : String(error),
+      );
     } finally {
       this.updating = false;
     }
@@ -299,6 +318,7 @@ export class HeatpumpAccessory {
     property: NormalizedProperty<ValueType, NormalizedType>,
     name: string) {
     property.normalized_value = x as NormalizedType;
+    this.pendingInput = true;
     this.platform.log.debug(`${name} onSet`, x);
   }
 

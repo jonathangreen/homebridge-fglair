@@ -26,12 +26,26 @@ class FglairApiTokens {
   }
 
   load() {
-    if (fs.existsSync(this.tokenPath)) {
-      const data = JSON.parse(fs.readFileSync(this.tokenPath, 'utf8'));
-      this.access = data.access;
-      this.refresh = data.refresh;
-      this.expires = data.expires;
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(this.tokenPath, 'utf8'));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        this.log.warn('Ignoring unreadable FGLair token file; logging in again:', error instanceof Error ? error.message : String(error));
+      }
+      return;
     }
+    const valid = data !== null && typeof data === 'object'
+      && (data.access === null || typeof data.access === 'string')
+      && (data.refresh === null || typeof data.refresh === 'string')
+      && (data.expires === null || typeof data.expires === 'number');
+    if (!valid) {
+      this.log.warn('Ignoring malformed FGLair token file; logging in again.');
+      return;
+    }
+    this.access = data.access;
+    this.refresh = data.refresh;
+    this.expires = data.expires;
   }
 
   save() {
@@ -40,7 +54,18 @@ class FglairApiTokens {
       refresh: this.refresh,
       expires: this.expires,
     });
-    fs.writeFileSync(this.tokenPath, data, {flag: 'w', mode: 0o600});
+    // Write a private temporary file and rename it into place: the rename is atomic, so an
+    // interrupted write can never leave a truncated token file, and the result is always 0600
+    // even if an older version created the file with looser permissions.
+    const temporary = `${this.tokenPath}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(temporary, data, {mode: 0o600});
+      fs.chmodSync(temporary, 0o600);
+      fs.renameSync(temporary, this.tokenPath);
+    } catch (error) {
+      fs.rmSync(temporary, {force: true});
+      throw error;
+    }
   }
 
   accessTokenValid(): boolean {
@@ -97,9 +122,13 @@ export class FglairApi {
       'Accept': 'application/json',
     };
     if(auth) {
-      headers['Authorization'] = 'auth_token ' + this.tokens.access;
+      headers['Authorization'] = this.authorization();
     }
     return headers;
+  }
+
+  private authorization() {
+    return 'auth_token ' + this.tokens.access;
   }
 
   protected async getTokens() {
@@ -125,7 +154,11 @@ export class FglairApi {
     const response = await fetch(url, {...options, signal: AbortSignal.timeout(15000)});
     if (response.status === 401 && options.headers.Authorization && retry) {
       await response.body?.cancel();
-      this.tokens.expires = 0;
+      // Only invalidate the token this request was sent with. If a concurrent request has
+      // already refreshed it, clearing it again would throw away the new token.
+      if (options.headers.Authorization === this.authorization()) {
+        this.tokens.expires = 0;
+      }
       await this.authenticate();
       return this.request(url, {...options, headers: this.headers()}, false);
     }
@@ -171,9 +204,14 @@ export class FglairApi {
       });
       this.tokens.fromResponse(await response.json() as AuthResponse);
     } catch (error) {
-      if (!(error instanceof FglairHttpError) || ![401, 403, 422].includes(error.status)) {
+      // A 4xx from the refresh endpoint means the refresh token itself was rejected, so log in
+      // again with the password. Outages, timeouts and rate limiting keep the saved tokens.
+      const rejected = error instanceof FglairHttpError && error.status >= 400 && error.status < 500
+        && ![408, 429].includes(error.status);
+      if (!rejected) {
         throw error;
       }
+      this.log.debug('FglairApi.authenticate: Refresh token rejected; logging in again.');
       await this.getTokens();
     }
   }
