@@ -507,7 +507,8 @@ test('HomeKit input is sent immediately during a backoff', async () => {
   accessory.retryAfter = Date.now() + 60000;
   await accessory.mainUpdateLoop();
   assert.equal(calls, 0);
-  accessory.onSetState(21, {set normalized_value(value) { this.value = value; }}, 'TargetTemperature');
+  const property = () => ({set normalized_value(value) { this.value = value; }});
+  accessory.onSetState(21, property(), property(), 'TargetTemperature');
   await accessory.mainUpdateLoop();
   assert.equal(calls, 1);
   // The input has been consumed, so background polling waits out the backoff again.
